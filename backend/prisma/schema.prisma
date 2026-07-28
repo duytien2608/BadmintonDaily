@@ -1,0 +1,110 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String          @id @default(cuid())
+  googleId  String          @unique
+  name      String
+  email     String          @unique
+  avatar    String?
+  level     String          @default("TB") // Trình độ (Y, Y+, TB-, TB, TB+, TBK)
+  gender    String          @default("NAM") // Giới tính (NAM, NU)
+  sessions  SessionPlayer[]
+  matches   MatchPlayer[]
+}
+
+model Session {
+  id         String          @id @default(cuid())
+  hostId     String
+  type       String          @default("OPEN") // "OPEN" or "TOURNAMENT"
+  date       DateTime        @default(now())
+  status     String          // "OPEN", "IN_PROGRESS", "CLOSED", "TOURNAMENT_SETUP", "TOURNAMENT_ONGOING"
+  startTime  String?         // e.g. "20:00"
+  endTime    String?         // e.g. "22:00"
+
+  tournamentFormat String?   // "KNOCKOUT" or "ROUND_ROBIN"
+  tournamentMaxScore Int?    @default(21)
+  
+  players    SessionPlayer[]
+  courts     SessionCourt[]
+  matches    Match[]
+  tournamentTeams TournamentTeam[]
+}
+
+model TournamentTeam {
+  id         String   @id @default(cuid())
+  sessionId  String
+  name       String
+  player1Id  String
+  player2Id  String?
+  
+  group      String?  // e.g. "A", "B"
+  points     Int      @default(0)
+  won        Int      @default(0)
+  lost       Int      @default(0)
+  pointDiff  Int      @default(0)
+
+  session    Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+model SessionCourt {
+  id        String   @id @default(cuid())
+  sessionId String
+  name      String   // e.g. "Sân 4", "Sân 5"
+  startTime String?
+  endTime   String?
+  
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  matches   Match[]
+}
+
+model SessionPlayer {
+  id              String   @id @default(cuid())
+  sessionId       String
+  userId          String
+  status          String   // "WAITING", "PLAYING", "PAUSED", "OFFLINE"
+  totalGames      Int      @default(0)
+  totalWins       Int      @default(0)
+  totalPointsDiff Int      @default(0)
+  joinedAt        DateTime @default(now())
+  queueEnteredAt  DateTime @default(now())
+
+  user            User     @relation(fields: [userId], references: [id])
+  session         Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+model Match {
+  id          String        @id @default(cuid())
+  sessionId   String
+  courtId     String?
+  status      String        // "ONGOING", "FINISHED"
+  team1Score  Int           @default(0)
+  team2Score  Int           @default(0)
+  createdAt   DateTime      @default(now())
+  endedAt     DateTime?
+  
+  tournamentPhase      String?  // e.g. "ROUND_ROBIN", "KNOCKOUT_16", "QUARTER", "SEMI", "FINAL"
+  tournamentMatchIndex Int?     // To place it in the UI bracket/group
+  tournamentTeam1Id    String?
+  tournamentTeam2Id    String?
+
+  players     MatchPlayer[]
+  session     Session       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  court       SessionCourt? @relation(fields: [courtId], references: [id], onDelete: Cascade)
+}
+
+model MatchPlayer {
+  id       String @id @default(cuid())
+  matchId  String
+  userId   String
+  team     Int    // 1 or 2
+
+  match    Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  user     User   @relation(fields: [userId], references: [id])
+}
