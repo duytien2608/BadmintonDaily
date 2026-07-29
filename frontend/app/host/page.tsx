@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { getSocket } from '../../lib/socket';
-import { Users, LayoutGrid, Zap, Trophy, X, Clock, Plus, Target, Edit, Play, Coffee, Minus } from 'lucide-react';
+import { Users, LayoutGrid, Zap, Trophy, X, Clock, Plus, Target, Edit, Play, Coffee, Minus, ArrowLeft } from 'lucide-react';
+import { useRouter } from 'next/navigation';
 
 import { QRCodeSVG } from 'qrcode.react';
 import toast from 'react-hot-toast';
@@ -56,9 +57,18 @@ const CourtCard = ({ court, sessionState, selectedPlayerId, isSinglesGlobal, max
     if (match && !isDrafting) {
       if ((s1 >= maxScore && s1 - s2 >= 2) || (s2 >= maxScore && s2 - s1 >= 2)) {
         setTimeout(() => {
-          if(confirm("Kết thúc trận đấu và lưu điểm?")) {
-            onFinishMatch(match.id);
-          }
+          toast((t) => (
+            <div>
+              <p className="mb-4 text-sm font-semibold">Kết thúc trận đấu và lưu điểm?</p>
+              <div className="flex space-x-3 justify-end">
+                <button className="px-3 py-1.5 bg-slate-600 text-white rounded text-xs font-bold" onClick={() => toast.dismiss(t.id)}>Hủy</button>
+                <button className="px-3 py-1.5 bg-primary text-white rounded text-xs font-bold" onClick={() => {
+                  toast.dismiss(t.id);
+                  onFinishMatch(match.id);
+                }}>Lưu điểm</button>
+              </div>
+            </div>
+          ), { duration: Infinity });
         }, 500);
       }
     }
@@ -273,6 +283,7 @@ const CourtCard = ({ court, sessionState, selectedPlayerId, isSinglesGlobal, max
 };
 
 export default function HostDashboard() {
+  const router = useRouter();
   const [sessionId, setSessionId] = useState('');
   const [sessionState, setSessionState] = useState<any>(null);
   const [currentUser, setCurrentUser] = useState<any>(null);
@@ -332,7 +343,7 @@ export default function HostDashboard() {
     });
 
     socket.on('errorMessage', (msg) => {
-      alert(msg);
+      toast.error(msg);
     });
 
     return () => {
@@ -361,7 +372,7 @@ export default function HostDashboard() {
             onClick={() => {
               toast.dismiss(t.id);
               getSocket().emit('endSession', { sessionId });
-              localStorage.removeItem('session-id');
+              localStorage.removeItem('host-session-id');
               window.location.href = '/';
             }}
           >
@@ -434,9 +445,18 @@ export default function HostDashboard() {
   };
 
   const removeCourt = (courtId: string) => {
-    if(confirm("Bạn có chắc chắn muốn xóa sân này?")) {
-      getSocket().emit('removeCourt', { sessionId, courtId });
-    }
+    toast((t) => (
+      <div>
+        <p className="mb-4 text-sm font-semibold">Bạn có chắc chắn muốn xóa sân này?</p>
+        <div className="flex justify-end space-x-2">
+          <button className="px-3 py-1 bg-slate-600 text-white rounded text-xs font-bold" onClick={() => toast.dismiss(t.id)}>Hủy</button>
+          <button className="px-3 py-1 bg-red-500 text-white rounded text-xs font-bold" onClick={() => {
+            toast.dismiss(t.id);
+            getSocket().emit('removeCourt', { sessionId, courtId });
+          }}>Xóa</button>
+        </div>
+      </div>
+    ), { duration: Infinity });
   };
 
   const updateMatchScore = (matchId: string, team1Score: number, team2Score: number) => {
@@ -465,10 +485,14 @@ export default function HostDashboard() {
       <div className="absolute top-0 left-0 w-[40rem] h-[40rem] bg-primary/10 rounded-full blur-3xl -z-10" />
       
       <header className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 glass-panel p-6 rounded-2xl gap-4">
-        <div>
-          <h2 className="text-3xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-primary to-accent">
-            Host Dashboard
-          </h2>
+        <div className="flex items-start">
+          <button onClick={() => router.back()} className="mt-1 mr-4 p-2 bg-slate-800/50 hover:bg-slate-700 rounded-full text-slate-300 hover:text-white transition-colors flex-shrink-0" title="Quay lại trang trước">
+            <ArrowLeft className="w-6 h-6" />
+          </button>
+          <div>
+            <h2 className="text-3xl font-extrabold bg-clip-text text-transparent bg-gradient-to-r from-primary to-accent">
+              Host Dashboard
+            </h2>
           <div className="flex items-center space-x-4 mt-2">
             <p className="text-sm text-slate-400">Mã tham gia: <span className="font-mono bg-slate-800 px-2 py-1 rounded text-white">{sessionId}</span></p>
             {sessionState?.startTime && sessionState?.endTime && (
@@ -487,6 +511,7 @@ export default function HostDashboard() {
               Kết thúc buổi
             </button>
           </div>
+        </div>
         </div>
         
         <div className="flex space-x-2 flex-wrap justify-end gap-y-2">

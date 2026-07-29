@@ -9,11 +9,66 @@ export class MatchmakingService {
       where: { id: sessionId },
       include: {
         courts: true,
-        matches: { where: { status: 'ONGOING' } }
+        matches: { where: { status: 'ONGOING' } },
+        tournamentTeams: true
       }
     });
 
-    if (!session || session.status !== 'IN_PROGRESS') return;
+    if (!session) return;
+
+    if (session.status === 'TOURNAMENT_ONGOING') {
+      const ongoingCourtIds = new Set(session.matches.map((m: any) => m.courtId));
+      const emptyCourtsList = session.courts.filter((c: any) => !ongoingCourtIds.has(c.id));
+      if (emptyCourtsList.length === 0) return;
+
+      const pendingMatches = await this.prisma.match.findMany({
+        where: { sessionId, status: 'PENDING' },
+        orderBy: { createdAt: 'asc' }
+      });
+
+      const playingUserIds = new Set<string>();
+      
+      // Helper to get players of a team
+      const getTeamPlayers = (teamId: string | null | undefined) => {
+        if (!teamId) return [];
+        const team = session.tournamentTeams.find((t: any) => t.id === teamId);
+        if (!team) return [];
+        return [team.player1Id, team.player2Id].filter(Boolean) as string[];
+      };
+
+      // Add users from ongoing matches
+      session.matches.forEach((m: any) => {
+        getTeamPlayers(m.tournamentTeam1Id).forEach(uid => playingUserIds.add(uid));
+        getTeamPlayers(m.tournamentTeam2Id).forEach(uid => playingUserIds.add(uid));
+      });
+
+      let assigned = 0;
+      for (const match of pendingMatches) {
+        if (assigned >= emptyCourtsList.length) break;
+        
+        const team1Users = getTeamPlayers(match.tournamentTeam1Id);
+        const team2Users = getTeamPlayers(match.tournamentTeam2Id);
+        
+        const isAnyUserPlaying = [...team1Users, ...team2Users].some(uid => playingUserIds.has(uid));
+        
+        if (isAnyUserPlaying) {
+          continue; 
+        }
+        
+        const court = emptyCourtsList[assigned];
+        await this.prisma.match.update({
+          where: { id: match.id },
+          data: { courtId: court.id, status: 'ONGOING' }
+        });
+        
+        team1Users.forEach(uid => playingUserIds.add(uid));
+        team2Users.forEach(uid => playingUserIds.add(uid));
+        assigned++;
+      }
+      return true;
+    }
+
+    if (session.status !== 'IN_PROGRESS') return;
 
     // Các sân đang trống
     const ongoingCourtIds = new Set(session.matches.map((m: any) => m.courtId));

@@ -2,6 +2,87 @@ import { Server, Socket } from 'socket.io';
 import { PrismaClient } from '@prisma/client';
 import { MatchmakingService } from '../services/matchmaking.service';
 
+async function checkAndGenerateNextRound(prisma: PrismaClient, io: Server, matchmaker: any, sessionId: string) {
+  const session = await prisma.session.findUnique({
+    where: { id: sessionId },
+    include: { tournamentTeams: true }
+  });
+  if (!session) return;
+
+  const knockoutPhaseMatches = await prisma.match.findMany({
+    where: { sessionId, tournamentPhase: { in: ['KNOCKOUT', 'SEMI_FINAL', 'FINAL', 'BRONZE'] } }
+  });
+
+  const progressionMatches = knockoutPhaseMatches.filter(m => m.tournamentPhase === 'KNOCKOUT' || m.tournamentPhase === 'SEMI_FINAL');
+  
+  if (progressionMatches.length > 0 && progressionMatches.every(m => m.status === 'FINISHED')) {
+    const hasFinal = knockoutPhaseMatches.find(m => m.tournamentPhase === 'FINAL');
+    if (!hasFinal) {
+        const eliminated = new Set<string>();
+        progressionMatches.forEach(m => {
+          if (m.team1Score > m.team2Score) eliminated.add(m.tournamentTeam2Id!);
+          else if (m.team2Score > m.team1Score) eliminated.add(m.tournamentTeam1Id!);
+          else eliminated.add(m.tournamentTeam2Id!); 
+        });
+
+        const participatingTeamIds = new Set<string>();
+        progressionMatches.forEach(m => {
+          participatingTeamIds.add(m.tournamentTeam1Id!);
+          participatingTeamIds.add(m.tournamentTeam2Id!);
+        });
+
+        const remainingTeams = session.tournamentTeams.filter(t => participatingTeamIds.has(t.id) && !eliminated.has(t.id));
+        
+        if (remainingTeams.length > 1) {
+          const newMatches = [];
+          const newPhase = remainingTeams.length === 2 ? 'FINAL' : (remainingTeams.length <= 4 ? 'SEMI_FINAL' : 'KNOCKOUT');
+          
+          for (let i = 0; i < remainingTeams.length; i += 2) {
+            if (i + 1 < remainingTeams.length) {
+              newMatches.push({
+                sessionId,
+                status: 'PENDING',
+                tournamentPhase: newPhase,
+                tournamentTeam1Id: remainingTeams[i].id,
+                tournamentTeam2Id: remainingTeams[i+1].id,
+              });
+            }
+          }
+
+          if (newPhase === 'FINAL') {
+             const semiFinals = progressionMatches.filter(m => m.tournamentPhase === 'SEMI_FINAL');
+             if (semiFinals.length === 2) {
+                const b1 = semiFinals[0].team1Score > semiFinals[0].team2Score ? semiFinals[0].tournamentTeam2Id : semiFinals[0].tournamentTeam1Id;
+                const b2 = semiFinals[1].team1Score > semiFinals[1].team2Score ? semiFinals[1].tournamentTeam2Id : semiFinals[1].tournamentTeam1Id;
+                if (b1 && b2) {
+                   newMatches.push({
+                     sessionId,
+                     status: 'PENDING',
+                     tournamentPhase: 'BRONZE',
+                     tournamentTeam1Id: b1,
+                     tournamentTeam2Id: b2,
+                   });
+                }
+             }
+          }
+          
+          if (newMatches.length > 0) {
+            await prisma.match.createMany({ data: newMatches });
+          }
+        }
+    }
+  }
+
+  const finalMatch = knockoutPhaseMatches.find(m => m.tournamentPhase === 'FINAL');
+  if (finalMatch && finalMatch.status === 'FINISHED') {
+     const championId = finalMatch.team1Score > finalMatch.team2Score ? finalMatch.tournamentTeam1Id : finalMatch.tournamentTeam2Id;
+     const champion = session.tournamentTeams.find(t => t.id === championId);
+     if (champion) {
+       io.to(sessionId).emit('tournamentChampion', champion);
+     }
+  }
+}
+
 export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
   const matchmaker = new MatchmakingService(prisma);
 
@@ -15,6 +96,11 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
 
       // Tự động tạo session nếu chưa tồn tại (giúp các nút thêm sân/khách hoạt động)
       const session = await prisma.session.findUnique({ where: { id: sessionId } });
+      if (session && session.status === 'CLOSED') {
+        socket.emit('errorMessage', 'Buổi đánh này đã kết thúc.');
+        return;
+      }
+      
       if (!session) {
         await prisma.session.create({
           data: {
@@ -27,12 +113,28 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
 
       // Add Host to SessionPlayer queue if not already
       if (userId) {
+        let dbUser = await prisma.user.findFirst({
+          where: { OR: [{ id: userId }, { googleId: userId }] }
+        });
+        if (!dbUser) {
+          // Tự động tạo user tạm nếu host chưa có trong DB
+          dbUser = await prisma.user.create({
+            data: {
+              name: 'Host',
+              googleId: userId,
+              email: `host-${Date.now()}@mock.com`,
+              level: 'TB',
+              gender: 'NAM'
+            }
+          });
+        }
+
         const existingHost = await prisma.sessionPlayer.findFirst({
-          where: { sessionId, userId }
+          where: { sessionId, userId: dbUser.id }
         });
         if (!existingHost) {
           await prisma.sessionPlayer.create({
-            data: { sessionId, userId, status: 'WAITING' }
+            data: { sessionId, userId: dbUser.id, status: 'WAITING' }
           });
         }
       }
@@ -43,29 +145,31 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
     });
 
     // Tạo Giải Đấu
-    socket.on('createTournamentSession', async ({ sessionId, userId, format, maxScore }) => {
-      socket.join(sessionId);
-      const existing = await prisma.session.findUnique({ where: { id: sessionId } });
-      if (!existing) {
-        await prisma.session.create({
+    socket.on('createTournamentSession', async ({ sessionId, userId, format, maxScore, deuceMaxScore }) => {
+      let session = await prisma.session.findUnique({ where: { id: sessionId } });
+      if (!session) {
+        session = await prisma.session.create({
           data: {
             id: sessionId,
             hostId: userId,
             type: 'TOURNAMENT',
             status: 'TOURNAMENT_SETUP',
             tournamentFormat: format || 'KNOCKOUT',
-            tournamentMaxScore: maxScore || 21
+            tournamentMaxScore: maxScore || 21,
+            tournamentDeuceMaxScore: deuceMaxScore || 30
           }
         });
       } else {
-        await prisma.session.update({
+        session = await prisma.session.update({
           where: { id: sessionId },
           data: {
             tournamentFormat: format || 'KNOCKOUT',
-            tournamentMaxScore: maxScore || 21
+            tournamentMaxScore: maxScore || 21,
+            tournamentDeuceMaxScore: deuceMaxScore || 30
           }
         });
       }
+      socket.join(sessionId);
       const sessionState = await getSessionState(prisma, sessionId);
       socket.emit('sessionState', sessionState);
     });
@@ -81,20 +185,62 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
       session.players.forEach((p: any) => uniquePlayersMap.set(p.user.id, p.user));
       let players = Array.from(uniquePlayersMap.values()) as any[];
 
-      for (let i = players.length - 1; i > 0; i--) {
+      let filteredPlayers = players;
+      if (method === 'SINGLES_MENS' || method === 'RANDOM_MENS') {
+        filteredPlayers = players.filter(p => p.gender !== 'NU');
+      } else if (method === 'SINGLES_WOMENS') {
+        filteredPlayers = players.filter(p => p.gender === 'NU');
+      }
+      
+      // Shuffle filteredPlayers
+      for (let i = filteredPlayers.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
-        [players[i], players[j]] = [players[j], players[i]];
+        [filteredPlayers[i], filteredPlayers[j]] = [filteredPlayers[j], filteredPlayers[i]];
       }
 
       const newTeams: any[] = [];
-      for (let i = 0; i < players.length; i += 2) {
-        if (i + 1 < players.length) {
+      
+      if (method === 'SINGLES_MENS' || method === 'SINGLES_WOMENS') {
+        for (let i = 0; i < filteredPlayers.length; i++) {
           newTeams.push({
             sessionId,
-            name: `Đội ${Math.floor(i/2) + 1}`,
-            player1Id: players[i].id,
-            player2Id: players[i+1].id
+            name: `${filteredPlayers[i].name}`,
+            player1Id: filteredPlayers[i].id
           });
+        }
+      } else if (method === 'RANDOM_MIXED') {
+        const men = players.filter(p => p.gender !== 'NU');
+        const women = players.filter(p => p.gender === 'NU');
+        // Shuffle both
+        for (let i = men.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [men[i], men[j]] = [men[j], men[i]];
+        }
+        for (let i = women.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [women[i], women[j]] = [women[j], women[i]];
+        }
+        
+        const pairsCount = Math.min(men.length, women.length);
+        for (let i = 0; i < pairsCount; i++) {
+          newTeams.push({
+            sessionId,
+            name: `Đội Nam-Nữ ${i + 1}`,
+            player1Id: men[i].id,
+            player2Id: women[i].id
+          });
+        }
+      } else {
+        // RANDOM_ANY or RANDOM_MENS
+        for (let i = 0; i < filteredPlayers.length; i += 2) {
+          if (i + 1 < filteredPlayers.length) {
+            newTeams.push({
+              sessionId,
+              name: `Đội ${Math.floor(i/2) + 1}`,
+              player1Id: filteredPlayers[i].id,
+              player2Id: filteredPlayers[i+1].id
+            });
+          }
         }
       }
 
@@ -111,7 +257,7 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
     });
 
     // Bắt đầu giải đấu
-    socket.on('startTournament', async ({ sessionId }) => {
+    socket.on('startTournament', async ({ sessionId, numCourts }) => {
       const session = await prisma.session.findUnique({
         where: { id: sessionId },
         include: { tournamentTeams: true }
@@ -124,8 +270,32 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
         data: { status: 'TOURNAMENT_ONGOING' }
       });
 
+      // Tạo sân
+      if (numCourts) {
+        await prisma.sessionCourt.deleteMany({ where: { sessionId } });
+        const courts = [];
+        for (let i = 0; i < numCourts; i++) {
+          courts.push({
+            sessionId,
+            name: `Sân ${i + 1}`
+          });
+        }
+        await prisma.sessionCourt.createMany({ data: courts });
+      }
+
       if (session.tournamentFormat === 'ROUND_ROBIN') {
-        const groups = Array.from(new Set(session.tournamentTeams.map(t => t.group).filter(Boolean)));
+        let groups = Array.from(new Set(session.tournamentTeams.map(t => t.group).filter(Boolean)));
+        
+        // If teams have no group (e.g., they were created during KNOCKOUT), force them to group 'A'
+        if (groups.length === 0 && session.tournamentTeams.length > 0) {
+          await prisma.tournamentTeam.updateMany({
+            where: { sessionId },
+            data: { group: 'A' }
+          });
+          session.tournamentTeams.forEach(t => t.group = 'A');
+          groups = ['A'];
+        }
+
         for (const g of groups) {
           const groupTeams = session.tournamentTeams.filter(t => t.group === g);
           for (let i = 0; i < groupTeams.length; i++) {
@@ -142,11 +312,52 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
             }
           }
         }
+      } else if (session.tournamentFormat === 'KNOCKOUT') {
+         const teams = session.tournamentTeams;
+         for (let i = 0; i < teams.length; i += 2) {
+           if (i + 1 < teams.length) {
+             await prisma.match.create({
+               data: {
+                 sessionId,
+                 status: 'PENDING',
+                 tournamentPhase: 'KNOCKOUT',
+                 tournamentTeam1Id: teams[i].id,
+                 tournamentTeam2Id: teams[i+1].id,
+               }
+             });
+           }
+         }
       }
 
+      await matchmaker.autoMatchmake(sessionId);
+      
       const sessionState = await getSessionState(prisma, sessionId);
       io.to(sessionId).emit('sessionState', sessionState);
       io.to(sessionId).emit('tournamentStarted');
+    });
+
+    // Tạo đội thủ công
+    socket.on('createManualTeam', async ({ sessionId, teamName, player1Id, player2Id, group }) => {
+      const session = await prisma.session.findUnique({ where: { id: sessionId } });
+      const defaultGroup = session?.tournamentFormat === 'ROUND_ROBIN' ? 'A' : null;
+      await prisma.tournamentTeam.create({
+        data: {
+          sessionId,
+          name: teamName,
+          player1Id,
+          player2Id: player2Id || null,
+          group: group || defaultGroup
+        }
+      });
+      const sessionState = await getSessionState(prisma, sessionId);
+      io.to(sessionId).emit('sessionState', sessionState);
+    });
+
+    // Xóa đội
+    socket.on('removeTournamentTeam', async ({ sessionId, teamId }) => {
+      await prisma.tournamentTeam.delete({ where: { id: teamId } });
+      const sessionState = await getSessionState(prisma, sessionId);
+      io.to(sessionId).emit('sessionState', sessionState);
     });
 
     // Giải Đấu: Tạo vòng loại trực tiếp
@@ -201,6 +412,14 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
         });
       }
 
+      const sessionState = await getSessionState(prisma, sessionId);
+      io.to(sessionId).emit('sessionState', sessionState);
+    });
+
+    // Giải Đấu: Tạo vòng tiếp theo cho Loại Trực Tiếp (Knockout thuần)
+    socket.on('generateNextKnockoutRound', async ({ sessionId }) => {
+      await checkAndGenerateNextRound(prisma, io, matchmaker, sessionId);
+      await matchmaker.autoMatchmake(sessionId);
       const sessionState = await getSessionState(prisma, sessionId);
       io.to(sessionId).emit('sessionState', sessionState);
     });
@@ -502,6 +721,13 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
         where: { id: matchId },
         data: { status: 'FINISHED', endedAt: new Date(), courtId: null }
       });
+      
+      if (match.tournamentPhase && ['KNOCKOUT', 'SEMI_FINAL', 'FINAL', 'BRONZE'].includes(match.tournamentPhase)) {
+         await checkAndGenerateNextRound(prisma, io, matchmaker, sessionId);
+      }
+      
+      // AUTO MATCHMAKE FOR TOURNAMENT TO BRING PENDING MATCHES IN
+      await matchmaker.autoMatchmake(sessionId);
 
       const sessionState = await getSessionState(prisma, sessionId);
       io.to(sessionId).emit('sessionState', sessionState);
@@ -509,9 +735,24 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
 
     // Tham gia hàng chờ
     socket.on('joinQueue', async ({ sessionId, userId }) => {
+      let dbUser = await prisma.user.findFirst({
+        where: { OR: [{ id: userId }, { googleId: userId }] }
+      });
+      if (!dbUser) {
+        dbUser = await prisma.user.create({
+          data: {
+            name: 'Host/Player',
+            googleId: userId,
+            email: `user-${Date.now()}@mock.com`,
+            level: 'TB',
+            gender: 'NAM'
+          }
+        });
+      }
+
       // Tìm hoặc tạo SessionPlayer
       const existing = await prisma.sessionPlayer.findFirst({
-        where: { sessionId, userId }
+        where: { sessionId, userId: dbUser.id }
       });
       if (existing) {
         await prisma.sessionPlayer.update({
@@ -522,7 +763,7 @@ export const setupSocketHandlers = (io: Server, prisma: PrismaClient) => {
         await prisma.sessionPlayer.create({
           data: {
             sessionId,
-            userId,
+            userId: dbUser.id,
             status: 'WAITING',
           }
         });
@@ -572,7 +813,13 @@ async function getSessionState(prisma: PrismaClient, sessionId: string) {
   });
 
   const matches = await prisma.match.findMany({
-    where: { sessionId, status: { in: ['ONGOING', 'DRAFTING'] } },
+    where: { 
+      sessionId, 
+      OR: [
+        { status: { in: ['ONGOING', 'DRAFTING', 'PENDING'] } },
+        { tournamentPhase: { not: null } }
+      ]
+    },
     include: { players: { include: { user: true } } }
   });
 
@@ -597,6 +844,13 @@ async function getSessionState(prisma: PrismaClient, sessionId: string) {
     }));
   }
 
+  let champion = null;
+  const finalMatch = matches.find(m => m.tournamentPhase === 'FINAL' && m.status === 'FINISHED');
+  if (finalMatch && tournamentTeams.length > 0) {
+    const championId = finalMatch.team1Score > finalMatch.team2Score ? finalMatch.tournamentTeam1Id : finalMatch.tournamentTeam2Id;
+    champion = tournamentTeams.find((t: any) => t.id === championId);
+  }
+
   return {
     players,
     matches,
@@ -604,6 +858,7 @@ async function getSessionState(prisma: PrismaClient, sessionId: string) {
     startTime: session?.startTime,
     endTime: session?.endTime,
     tournamentTeams,
-    sessionDetails: session
+    sessionDetails: session,
+    champion
   };
 }
