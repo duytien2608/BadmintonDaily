@@ -110,5 +110,22 @@ export const authRouter = (prisma: PrismaClient) => {
     }
   });
 
+  router.get('/history/:id', async (req, res) => {
+    try {
+      const { id } = req.params;
+      
+      const history = await prisma.sessionPlayer.findMany({
+        where: { userId: id, session: { status: 'CLOSED' } },
+        include: { session: true },
+        orderBy: { session: { date: 'desc' } }
+      });
+
+      res.json({ history });
+    } catch (error) {
+      console.error('Fetch history error:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
   return router;
 };

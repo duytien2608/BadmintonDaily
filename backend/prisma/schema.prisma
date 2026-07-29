@@ -30,6 +30,7 @@ model Session {
 
   tournamentFormat String?   // "KNOCKOUT" or "ROUND_ROBIN"
   tournamentMaxScore Int?    @default(21)
+  tournamentDeuceMaxScore Int? @default(30)
   
   players    SessionPlayer[]
   courts     SessionCourt[]

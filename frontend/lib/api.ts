@@ -6,4 +6,5 @@ export const API_ENDPOINTS = {
   LOGIN_GOOGLE: `${API_BASE_URL}/api/login/google`,
   REGISTER_GOOGLE: `${API_BASE_URL}/api/register/google`,
   UPDATE_PROFILE: `${API_BASE_URL}/api/update/profile`,
+  GET_HISTORY: (id: string) => `${API_BASE_URL}/api/history/${id}`,
 };

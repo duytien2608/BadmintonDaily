@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useRef } from 'react';
 import { getSocket } from '../../lib/socket';
-import { Activity, Clock, Coffee, Play, User as UserIcon, QrCode, X, Target, Trophy, BellRing } from 'lucide-react';
+import { Activity, Clock, Coffee, Play, User as UserIcon, QrCode, X, Target, Trophy, BellRing, ArrowLeft } from 'lucide-react';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import toast from 'react-hot-toast';
 
@@ -71,10 +71,18 @@ export default function PlayerDashboard() {
       }, 3000);
     });
 
+    socket.on('errorMessage', (msg) => {
+      toast.error(msg);
+      sessionStorage.removeItem("currentSessionId");
+      setHasJoined(false);
+      setSessionId('');
+    });
+
     return () => {
       socket.off('sessionState');
       socket.off('matchStarted');
       socket.off('sessionEnded');
+      socket.off('errorMessage');
     };
   }, [sessionId, currentUser, hasJoined]);
 
@@ -96,6 +104,9 @@ export default function PlayerDashboard() {
   if (!hasJoined) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6 relative">
+        <button onClick={() => window.history.back()} className="absolute top-6 left-6 md:top-8 md:left-8 p-3 bg-slate-800/50 hover:bg-slate-700 rounded-full text-slate-300 hover:text-white transition-colors z-10 shadow-lg border border-slate-700" title="Quay lại trang trước">
+          <ArrowLeft className="w-6 h-6" />
+        </button>
         <div className="absolute top-0 right-0 w-[40rem] h-[40rem] bg-accent/10 rounded-full blur-3xl -z-10" />
         <div className="glass-panel p-8 rounded-3xl w-full max-w-md text-center">
           <div className="w-16 h-16 bg-accent/20 rounded-2xl flex items-center justify-center mx-auto mb-6">
@@ -184,8 +195,11 @@ export default function PlayerDashboard() {
       {/* Background styling */}
       <div className="absolute top-0 right-0 w-[40rem] h-[40rem] bg-accent/10 rounded-full blur-3xl -z-10" />
 
-      <header className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 glass-panel p-4 md:p-6 rounded-2xl gap-4">
+      <header className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 glass-panel p-4 md:p-6 rounded-2xl gap-4 relative">
         <div className="flex items-center space-x-4">
+          <button onClick={() => window.history.back()} className="p-2 bg-slate-800/50 hover:bg-slate-700 rounded-full text-slate-300 hover:text-white transition-colors" title="Quay lại trang trước">
+            <ArrowLeft className="w-6 h-6" />
+          </button>
           <div className="w-14 h-14 rounded-full bg-gradient-to-tr from-accent to-primary p-0.5">
             <div className="w-full h-full bg-slate-900 rounded-full flex items-center justify-center">
               <UserIcon className="w-7 h-7 text-white" />
